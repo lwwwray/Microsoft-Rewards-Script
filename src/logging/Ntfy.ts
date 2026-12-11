@@ -2,8 +2,14 @@ import { httpRequest } from '../util/Http'
 import type { HttpRequestConfig } from '../util/Http'
 import PQueue from 'p-queue'
 import type { WebhookNtfyConfig } from '../interface/Config'
-import type { LogLevel } from './Logger'
 import { flushQueue } from './Queue'
+
+export interface NtfySendOptions {
+    title?: string
+    priority?: 1 | 2 | 3 | 4 | 5
+    tags?: string[]
+    markdown?: boolean
+}
 
 const ntfyQueue = new PQueue({
     interval: 1000,
@@ -11,35 +17,61 @@ const ntfyQueue = new PQueue({
     carryoverConcurrencyCount: true
 })
 
-export async function sendNtfy(config: WebhookNtfyConfig, content: string, level: LogLevel): Promise<void> {
-    if (!config?.url) return
+function resolveNtfyEndpoint(rawUrl: string, configuredTopic?: string): { endpoint: string; topic: string } | null {
+    const trimmedUrl = rawUrl.trim().replace(/\/+$/, '')
+    const trimmedTopic = configuredTopic?.trim().replace(/^\/+|\/+$/g, '')
 
-    switch (level) {
-        case 'error':
-            config.priority = 5 // Highest
-            break
-
-        case 'warn':
-            config.priority = 4
-            break
-
-        default:
-            break
+    if (trimmedTopic) {
+        return { endpoint: trimmedUrl, topic: trimmedTopic }
     }
 
-    const headers: Record<string, string> = { 'Content-Type': 'text/plain' }
-    if (config.title) headers['Title'] = config.title
-    if (config.tags?.length) headers['Tags'] = config.tags.join(',')
-    if (config.priority) headers['Priority'] = String(config.priority)
+    try {
+        const parsed = new URL(trimmedUrl)
+        const segments = parsed.pathname.split('/').filter(Boolean)
+        const topic = segments.pop()
+        if (!topic) return null
+        parsed.pathname = segments.length ? `/${segments.join('/')}` : '/'
+        return { endpoint: parsed.toString().replace(/\/+$/, ''), topic }
+    } catch {
+        return null
+    }
+}
+
+export async function sendNtfy(
+    config: WebhookNtfyConfig,
+    content: string,
+    options: NtfySendOptions = {}
+): Promise<void> {
+    if (!config?.url) return
+
+    const target = resolveNtfyEndpoint(config.url, config.topic)
+    if (!target) {
+        console.error('[Ntfy] 缺少有效的 topic 配置，跳过推送')
+        return
+    }
+
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' }
     if (config.token) headers['Authorization'] = `Bearer ${config.token}`
 
-    const url = config.topic ? `${config.url}/${config.topic}` : config.url
+    const payload: Record<string, unknown> = {
+        topic: target.topic,
+        message: content,
+        priority: options.priority ?? config.priority ?? 3
+    }
+
+    const title = options.title ?? config.title
+    if (title) payload.title = title
+
+    const tags = options.tags ?? config.tags
+    if (tags?.length) payload.tags = tags
+
+    if (options.markdown) payload.markdown = true
 
     const request: HttpRequestConfig = {
         method: 'POST',
-        url: url,
+        url: target.endpoint,
         headers,
-        data: content,
+        data: payload,
         timeout: 10000
     }
 
@@ -49,6 +81,7 @@ export async function sendNtfy(config: WebhookNtfyConfig, content: string, level
         } catch (err) {
             const status = (err as { response?: { status?: number } })?.response?.status
             if (status === 429) return
+            console.error('[Ntfy] 推送失败:', err instanceof Error ? err.message : String(err))
         }
     })
 }

@@ -338,9 +338,6 @@ export class MicrosoftRewardsBot {
                     if (webhook.discord?.enabled && webhook.discord.url) {
                         sendDiscord(webhook.discord.url, content, level)
                     }
-                    if (webhook.ntfy?.enabled && webhook.ntfy.url) {
-                        sendNtfy(webhook.ntfy, content, level)
-                    }
                     if (webhook.telegram?.enabled && webhook.telegram.botToken && webhook.telegram.chatId) {
                         sendTelegram(webhook.telegram, content, level)
                     }
@@ -385,6 +382,7 @@ export class MicrosoftRewardsBot {
 
                 await this.sendPushPlusSummary(allAccountStats, runStartTime, hadWorkerFailure)
                 await this.sendServerChanSummary(allAccountStats, runStartTime, hadWorkerFailure)
+                await this.sendNtfySummary(allAccountStats, runStartTime, hadWorkerFailure)
                 await this.sendClawBotSummary(allAccountStats, runStartTime, hadWorkerFailure)
                 await flushAllWebhooks()
 
@@ -561,6 +559,104 @@ export class MicrosoftRewardsBot {
         await sendServerChan(serverchan, content, dynamicTitle)
     }
 
+    private formatPoints(points: number): string {
+        return Number.isFinite(points) ? points.toLocaleString('en-US') : String(points)
+    }
+
+    private formatDurationZh(seconds: number): string {
+        if (!Number.isFinite(seconds) || seconds < 0) return '0秒'
+        const totalSeconds = Math.round(seconds)
+        if (totalSeconds < 60) return `${totalSeconds}秒`
+        const hours = Math.floor(totalSeconds / 3600)
+        const minutes = Math.floor((totalSeconds % 3600) / 60)
+        const secs = totalSeconds % 60
+        if (hours > 0) return minutes > 0 ? `${hours}小时${minutes}分` : `${hours}小时`
+        return secs > 0 ? `${minutes}分${secs}秒` : `${minutes}分`
+    }
+
+    private buildNtfySummary(
+        accountStats: AccountStats[],
+        runStartTime: number,
+        hadWorkerFailure: boolean
+    ): { title: string; content: string; hasFailure: boolean } {
+        const totalCollectedPoints = accountStats.reduce((sum, s) => sum + s.collectedPoints, 0)
+        const totalInitialPoints = accountStats.reduce((sum, s) => sum + s.initialPoints, 0)
+        const totalFinalPoints = accountStats.reduce((sum, s) => sum + s.finalPoints, 0)
+        const totalDurationSec = (Date.now() - runStartTime) / 1000
+        const timestamp = formatLocalTimestamp(new Date()).slice(0, 16)
+        const failedCount = accountStats.filter(s => !s.success).length
+        const hasFailure = hadWorkerFailure || failedCount > 0
+
+        if (accountStats.length === 1) {
+            const stat = accountStats[0]!
+            const title = hasFailure ? '微软积分异常' : `微软积分 +${this.formatPoints(stat.collectedPoints)} 分`
+            const lines: string[] = [
+                `状态：${hasFailure ? '❌ 执行异常' : '✅ 已完成'}`,
+                `本次：+${this.formatPoints(stat.collectedPoints)} 分`,
+                `余额：${this.formatPoints(stat.initialPoints)} → ${this.formatPoints(stat.finalPoints)}`,
+                ''
+            ]
+            if (stat.error) {
+                lines.push(`原因：${stat.error}`, '')
+            }
+            lines.push(
+                `账号：${stat.email}`,
+                `耗时：${this.formatDurationZh(stat.duration)}`,
+                `时间：${timestamp}`
+            )
+            return { title, content: lines.join('\n'), hasFailure }
+        }
+
+        const total = accountStats.length
+        const succeeded = total - failedCount
+        const title = hasFailure
+            ? `微软积分异常（${failedCount}/${total} 失败）`
+            : `微软积分 +${this.formatPoints(totalCollectedPoints)} 分（${succeeded}/${total}）`
+
+        const lines: string[] = [
+            `状态：${hasFailure ? `❌ 存在异常（${succeeded}/${total} 成功）` : `✅ 全部完成（${succeeded}/${total}）`}`,
+            `总计：+${this.formatPoints(totalCollectedPoints)} 分`,
+            `余额：${this.formatPoints(totalInitialPoints)} → ${this.formatPoints(totalFinalPoints)}`,
+            `耗时：${this.formatDurationZh(totalDurationSec)}`,
+            `时间：${timestamp}`
+        ]
+
+        if (accountStats.length > 0) {
+            lines.push('', '---')
+            for (const [idx, stat] of accountStats.entries()) {
+                const icon = stat.success ? '✅' : '❌'
+                lines.push(
+                    '',
+                    `${idx + 1}. ${stat.email}`,
+                    `${icon} +${this.formatPoints(stat.collectedPoints)} 分｜${this.formatPoints(stat.initialPoints)} → ${this.formatPoints(stat.finalPoints)}｜${this.formatDurationZh(stat.duration)}`
+                )
+                if (stat.error) {
+                    lines.push(`原因：${stat.error}`)
+                }
+            }
+        }
+
+        return { title, content: lines.join('\n'), hasFailure }
+    }
+
+    private async sendNtfySummary(
+        accountStats: AccountStats[],
+        runStartTime: number,
+        hadWorkerFailure: boolean
+    ): Promise<void> {
+        const ntfy = this.config?.webhook?.ntfy
+        if (!ntfy?.enabled || !ntfy.url) {
+            return
+        }
+
+        const { title, content, hasFailure } = this.buildNtfySummary(accountStats, runStartTime, hadWorkerFailure)
+        const basePriority = ntfy.priority ?? 3
+        const priority = hasFailure ? (Math.max(basePriority, 4) as 1 | 2 | 3 | 4 | 5) : basePriority
+        const tags = hasFailure ? ['warning', 'x'] : ['white_check_mark', 'trophy']
+
+        await sendNtfy(ntfy, content, { title, priority, tags })
+    }
+
     private async runTasks(accounts: Account[], runStartTime: number): Promise<AccountStats[]> {
         const accountStats: AccountStats[] = []
 
@@ -693,6 +789,7 @@ export class MicrosoftRewardsBot {
 
             await this.sendPushPlusSummary(accountStats, runStartTime, hadFailure)
             await this.sendServerChanSummary(accountStats, runStartTime, hadFailure)
+            await this.sendNtfySummary(accountStats, runStartTime, hadFailure)
             await this.sendClawBotSummary(accountStats, runStartTime, hadFailure)
             await flushAllWebhooks()
 
