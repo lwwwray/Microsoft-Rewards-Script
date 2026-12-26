@@ -19,6 +19,18 @@ const POINTS_STAGNANT_LIMIT = 10
 const SEARCH_BOX = '#sb_form_q'
 const RESULT_LINK = '#b_results .b_algo h2'
 
+async function gotoWithRetry(page: Page, url: string): Promise<void> {
+    for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+            await page.goto(url)
+            return
+        } catch (error) {
+            if (attempt === 3) throw error
+            await new Promise(resolve => setTimeout(resolve, attempt === 1 ? 5000 : 15000))
+        }
+    }
+}
+
 interface SessionStats {
     totalGained: number
     performed: number
@@ -103,7 +115,7 @@ export class Search extends BaseActivity {
             )
 
             await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-SEED', true)
-            await page.goto(URLs.bing.origin)
+            await gotoWithRetry(page, URLs.bing.origin)
             await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
             await this.bot.browser.utils.tryDismissAllMessages(page)
 
@@ -118,8 +130,18 @@ export class Search extends BaseActivity {
                 await this.bingSearch(page, query, isMobile)
                 stats.performed++
 
-                await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-CAPTURE')
-                const gained = await tracker.measure()
+                // 查分失败（网络抖动）不应中断整个会话：本轮记为未得分，下一次成功的 measure 会把累计增量补算回来
+                let gained = 0
+                try {
+                    await this.bot.browser.func.synchronizeActiveBrowserCookies('SEARCH-COOKIE-CAPTURE')
+                    gained = await tracker.measure()
+                } catch (error) {
+                    this.bot.logger.warn(
+                        isMobile,
+                        tracker.context,
+                        `查询积分进度失败，继续下一次搜索 | ${error instanceof Error ? error.message : String(error)}`
+                    )
+                }
                 if (gained > 0) {
                     stats.stagnant = 0
                     stats.totalGained += gained
@@ -153,7 +175,7 @@ export class Search extends BaseActivity {
         this.searchCount++
 
         if (this.searchCount % REFRESH_EVERY === 0) {
-            await page.goto(URLs.bing.origin)
+            await gotoWithRetry(page, URLs.bing.origin)
             await page.waitForLoadState('domcontentloaded', { timeout: 8000 }).catch(() => {})
             await this.bot.browser.utils.tryDismissAllMessages(page)
         }

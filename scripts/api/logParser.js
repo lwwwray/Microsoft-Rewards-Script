@@ -96,8 +96,12 @@ function ensureAccount(state, email) {
 }
 
 // All patterns adapted for the Chinese-localized fork of Microsoft-Rewards-Script.
-// The field names (offers=, pointsGained=, currentBalance=, etc.) remain in English
-// inside the log messages, but the surrounding text is Chinese.
+// Search activity logs use Chinese field names (获得积分=, 当前余额=), while other
+// activities still log English field names (pointsGained=, currentBalance=).
+// BrowserSearch and ApiSearch log the same SEARCH-BING events with different wording
+// (开始必应搜索/必应搜索完成 vs 开始 Bing 搜索/Bing 搜索完成) - both are recognized.
+// Bonus search points are counted once via the SEARCH-MANAGER rollup (奖励搜索汇总);
+// the per-session end logs (加成搜索刷分, 奖励搜索完成) duplicate it and are ignored.
 const RE = {
     runStart: /^启动微软奖励脚本 \| v(\S+) \| 账户数: (\d+) \| 集群数: (\d+)/,
     accountStart: /^开始处理账户: (\S+) \| geoLocale: ([^|]+?)(?: \| locale: (\S+))?(?: \| 缓存区域: (\S+))?\s*$/,
@@ -113,7 +117,7 @@ const RE = {
     flowFailed: /(\S+@\S+) 的.*流程失败:/i,
     accountDelay: /^等待 ([\d.]+) 秒后开始下一个账户(?: \((\S+@\S+)\))?$/,
 
-    searchStart: /^开始必应搜索 \| 当前余额=(\d+)/,
+    searchStart: /^开始(?:必应搜索| Bing 搜索) \| 当前余额=(\d+)/,
     flowCollected: /^积分已收集 \| 获得积分=(-?\d+) \| 现余额=(\d+) \| 账户=(\S+@\S+)/
 }
 
@@ -138,9 +142,13 @@ function accountEmailForEntry(state, entry) {
 function pointEventSource(title, message) {
     switch (title) {
         case 'SEARCH-BING':
-            return message.startsWith('必应搜索完成') ? 'search' : null
+            return message.startsWith('必应搜索完成') || message.startsWith('Bing 搜索完成') ? 'search' : null
         case 'SEARCH-BONUS':
             return message.startsWith('必应搜索完成') ? 'bonus' : null
+        case 'SEARCH-MANAGER':
+            // SearchManager.bonusMobile rollup - counted instead of the duplicate
+            // session-end logs (加成搜索刷分, 奖励搜索完成) to avoid double counting.
+            return message.startsWith('奖励搜索汇总') ? 'bonus' : null
         case 'READ-TO-EARN':
             return message.startsWith('文章后的积分变化') ||
                 message.startsWith('未获得积分，停止读文赚积分') ||
@@ -233,8 +241,8 @@ function applyLivePoints(state, entry) {
     const source = pointEventSource(entry.title, msg)
     if (!source) return false
 
-    const gained = numericField(msg, 'pointsGained')
-    const balance = numericField(msg, 'currentBalance')
+    const gained = numericField(msg, 'pointsGained') ?? numericField(msg, '获得积分')
+    const balance = numericField(msg, 'currentBalance') ?? numericField(msg, '当前余额')
     if (gained == null && balance == null) return false
     return addGain(target(), gained ?? 0, balance, source)
 }
