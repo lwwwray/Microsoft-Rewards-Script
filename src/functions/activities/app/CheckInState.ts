@@ -11,7 +11,7 @@ function isTrue(value: string | undefined): boolean {
     return value?.toLowerCase() === 'true'
 }
 
-function dateKey(value: string | Date, country: string): string | null {
+export function dateKey(value: string | Date, country: string): string | null {
     const date = new Date(value)
     if (!Number.isFinite(date.getTime())) return null
     return new Intl.DateTimeFormat('en-CA', {

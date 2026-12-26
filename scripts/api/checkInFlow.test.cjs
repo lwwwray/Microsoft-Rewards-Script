@@ -1,6 +1,8 @@
 const assert = require('node:assert/strict')
 const test = require('node:test')
 const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const cluster = require('node:cluster')
 const { EventEmitter } = require('node:events')
 require('../../node_modules/ts-node/register/transpile-only.js')
@@ -41,6 +43,29 @@ function flowBot(t, mode, failure) {
 }
 
 for (const mode of ['browser', 'full-api']) {
+    test(mode + ': a fresh run skips only an already confirmed check-in', async t => {
+        const sessionPath = fs.mkdtempSync(path.join(os.tmpdir(), 'checkin-flow-'))
+        t.after(() => fs.rmSync(sessionPath, { recursive: true, force: true }))
+        t.mock.timers.enable({ apis: ['Date'], now: Date.parse('2026-12-26T07:00:00+08:00') })
+        const morning = flowBot(t, mode, false)
+        morning.bot.config.sessionPath = sessionPath
+        morning.bot.http.request = t.mock.fn(async () => ({
+            status: 200,
+            data: { response: { activity: { type: 103, p: 5 }, balance: 105 } }
+        }))
+        assert.equal((await morning.bot.Main(account)).error, undefined)
+        assert.equal(morning.bot.http.request.mock.callCount(), 1)
+
+        t.mock.timers.tick(10 * 3600000)
+        const evening = flowBot(t, mode, 'reset')
+        evening.bot.config.sessionPath = sessionPath
+        const result = await evening.bot.Main(account)
+        assert.equal(evening.bot.http.request.mock.callCount(), 0)
+        assert.equal(result.error, undefined)
+        assert.deepEqual(evening.later, ['read', 'search'])
+        assert.equal(evening.bot.utils.wait.mock.callCount(), 1)
+    })
+
     for (const failure of [false, 'reset']) {
         test(mode + ': check-in ' + (failure || 'success') + ' retains later work and normal intervals', async t => {
             const { bot, later } = flowBot(t, mode, failure)

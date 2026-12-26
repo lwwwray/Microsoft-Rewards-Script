@@ -1,6 +1,10 @@
 const assert = require('node:assert/strict')
+const fs = require('node:fs')
+const os = require('node:os')
+const path = require('node:path')
 const test = require('node:test')
 require('../../node_modules/ts-node/register/transpile-only.js')
+const { executionContext } = require('../../src/index.ts')
 const BrowserFunc = require('../../src/browser/BrowserFunc.ts').default
 const { DailyCheckIn } = require('../../src/functions/activities/app/DailyCheckIn.ts')
 const { resolveCheckInState } = require('../../src/functions/activities/app/CheckInState.ts')
@@ -111,6 +115,88 @@ function checkInBot(t, promotions = [legacy()]) {
     bot.browser.func.getAppDashboardData = t.mock.fn(async () => ({ response: { promotions } }))
     return bot
 }
+
+function persistentCheckIn(t) {
+    const bot = checkInBot(t, [recordedLegacy])
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'checkin-state-'))
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }))
+    bot.config.sessionPath = dir
+    const run = (email = account.email) =>
+        executionContext.run({ isMobile: true, account: { email } }, () => new DailyCheckIn(bot).doDailyCheckIn())
+    return { bot, run, file: path.join(dir, 'daily-checkins.db') }
+}
+
+test('confirmed check-ins are isolated by account and reset at Beijing midnight', async t => {
+    const { bot, run, file } = persistentCheckIn(t)
+    t.mock.timers.setTime(Date.parse('2026-12-26T23:59:59+08:00'))
+    bot.http.request = t.mock.fn(async () => ({
+        status: 200,
+        data: { response: { activity: { p: 5, type: 103 } } }
+    }))
+    assert.equal(await run(), true)
+    assert.equal(fs.readFileSync(file).includes(account.email), false)
+    assert.equal(await run(account.email.toUpperCase()), false)
+    assert.equal(await run('two@example.invalid'), true)
+    assert.equal(await run(), false)
+    assert.equal(bot.http.request.mock.callCount(), 2)
+    t.mock.timers.tick(1000)
+    assert.equal(await run(), true)
+    assert.equal(await run(), false)
+    assert.equal(bot.http.request.mock.callCount(), 3)
+})
+
+test('unconfirmed zero, API error and balance-only changes never suppress a later check-in', async t => {
+    const { bot, run, file } = persistentCheckIn(t)
+    bot.http.request = async () => ({ status: 200, data: { response: { balance: 105 } } })
+    assert.equal(await run(), true)
+    bot.http.request = async () => ({ status: 500, data: { response: { activity: { p: 5 } } } })
+    await assert.rejects(run(), /签到接口未确认成功/)
+    bot.http.request = async () => ({
+        status: 200,
+        data: { response: { balance: 105, activity: { p: 0 }, isDuplicate: false } }
+    })
+    await assert.rejects(run(), /签到未确认到账/)
+    assert.equal(fs.existsSync(file), false)
+    bot.http.request = async () => ({ status: 200, data: { response: { isDuplicate: true } } })
+    assert.equal(await run(), true)
+    assert.equal(await run(), false)
+})
+
+test('explicit completion survives a later stale dashboard', async t => {
+    const { bot, run } = persistentCheckIn(t)
+    let reads = 0
+    bot.browser.func.getAppDashboardData = async () => ({
+        response: { promotions: [++reads === 2 ? completedLegacy : recordedLegacy] }
+    })
+    assert.equal(await run(), true)
+    assert.equal(await run(), false)
+    assert.equal(reads, 2)
+    assert.equal(bot.http.request.mock.callCount(), 1)
+})
+
+test('a check-in crossing midnight cannot count as the next day', async t => {
+    const { bot, run } = persistentCheckIn(t)
+    t.mock.timers.setTime(Date.parse('2026-12-26T23:59:59+08:00'))
+    bot.http.request = t.mock.fn(async () => {
+        t.mock.timers.tick(2000)
+        return { status: 200, data: { response: { activity: { p: 5 } } } }
+    })
+    assert.equal(await run(), true)
+    assert.equal(await run(), true)
+    assert.equal(await run(), false)
+    assert.equal(bot.http.request.mock.callCount(), 2)
+})
+
+test('a broken local record cannot mask a failure or turn a success into an error', async t => {
+    const { bot, run, file } = persistentCheckIn(t)
+    fs.mkdirSync(file)
+    await assert.rejects(run(), /签到未确认到账/)
+    bot.http.request = async () => ({ status: 200, data: { response: { activity: { p: 5 } } } })
+    assert.equal(await run(), true)
+    assert.equal(bot.userData.gainedPoints, 5)
+    assert.ok(bot.logger.warn.mock.calls.some(call => /读取失败/.test(call.arguments[2])))
+    assert.ok(bot.logger.warn.mock.calls.some(call => /保存失败/.test(call.arguments[2])))
+})
 
 test('already checked-in account skips the repeated request', async t => {
     const bot = checkInBot(t, [completedLegacy])

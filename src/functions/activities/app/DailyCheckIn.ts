@@ -2,6 +2,7 @@ import { URLs } from '../../../constants/urls'
 import type { HttpRequestConfig } from '../../../util/Http'
 import { randomUUID } from 'crypto'
 import { BaseActivity } from '../BaseActivity'
+import { checkInRecord } from './CheckInRecord'
 import { resolveCheckInState, type CheckInState } from './CheckInState'
 
 interface CheckInResponse {
@@ -27,9 +28,21 @@ export class DailyCheckIn extends BaseActivity {
             return false
         }
 
+        const record = checkInRecord(
+            this.bot.config.sessionPath,
+            this.bot.currentAccountEmail,
+            this.bot.userData.geoLocale,
+            message => this.bot.logger.warn(this.bot.isMobile, 'DAILY-CHECK-IN', message)
+        )
+        if (record?.isConfirmed()) {
+            this.bot.logger.info(this.bot.isMobile, 'DAILY-CHECK-IN', '本账号今日已确认签到，跳过重复请求')
+            return false
+        }
+
         this.oldBalance = Number(this.bot.userData.currentPoints ?? 0)
         const before = await this.getCheckInState()
         if (before.status === 'complete') {
+            record?.confirm()
             this.bot.logger.info(
                 this.bot.isMobile,
                 'DAILY-CHECK-IN',
@@ -67,6 +80,9 @@ export class DailyCheckIn extends BaseActivity {
                 'DAILY-CHECK-IN',
                 `已收到每日签到响应 | status=${response.status} | activity.p=${awarded} | activity.type=${payload?.activity?.type ?? '未知'} | isDuplicate=${isDuplicate} | responseBalance=${payload?.balance ?? '未提供'}`
             )
+
+            // 其他活动也能改变总余额，仅凭余额增加不写入签到记录。
+            if (awarded > 0 || isDuplicate) record?.confirm()
 
             // 1. 接口直接给出本次活动得分：以此为准，不再依赖余额或状态回读
             if (awarded > 0) {
@@ -121,6 +137,7 @@ export class DailyCheckIn extends BaseActivity {
                         : `签到未确认到账 | pointsGained=0 | currentBalance=${balance} | state=${after.status} | isDuplicate=${isDuplicate}`
                 )
             }
+            record?.confirm()
             this.bot.logger.info(
                 this.bot.isMobile,
                 'DAILY-CHECK-IN',
